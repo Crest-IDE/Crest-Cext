@@ -56,7 +56,13 @@ case "$scenario" in
           expired) emit '{"items":[{"repository":"crest-ide/extensions-registry","permission":"admin","verified_at":"2019-12-01T00:00:00Z","expires_at":"2020-01-01T00:00:00Z"}]}'; printf '200' ;;
           *) emit '{"items":[{"repository":"crest-ide/extensions-registry","permission":"admin","verified_at":"2027-01-01T00:00:00Z","expires_at":"2099-01-31T00:00:00Z"}]}'; printf '200' ;;
         esac ;;
-      GET:*"/me") emit '{"publisher_id":"p1","github_login":"testone","status":"active","is_maintainer":false}'; printf '200' ;;
+      GET:*"/me")
+        if [ "${CEXT_MOCK_SCENARIO:-}" = "tokeninfo" ]; then
+          emit '{"publisher_id":"p1","github_login":"testone","status":"active","is_maintainer":false,"token":{"name":"Laptop","token_prefix":"cpm_pat_ab12","expires_at":"9999-12-31T23:59:59Z","never_expires":true,"scopes":["submissions:write","submissions:read"]}}'
+        else
+          emit '{"publisher_id":"p1","github_login":"testone","status":"active","is_maintainer":false}'
+        fi
+        printf '200' ;;
       POST:*"/v1/submissions")
         if [ -n "$data_file" ] && grep -q '"storageProvider": *"tigris"' "$data_file" 2>/dev/null; then
           emit '{"submission_id":"sub-mock-1","status":"received","canonical_sha256":"abc123","poll_url":"/v1/submissions/sub-mock-1"}'; printf '202'
@@ -296,6 +302,98 @@ check "stdin login still succeeds" [ "$stdin_rc" -eq 0 ]
 check "stdin login does not invoke opener" bash -c '! grep -q "^opener:" "$1"' _ "$CEXT_MOCK_LOG"
 check "stdin login stored token" bash -c '[ "$(cat "$1")" = "stdintoken123" ]' _ "$XDG_CONFIG_HOME/cext/token"
 check "stdin login shows fresh repository verification" grep -q "repository: crest-ide/extensions-registry (admin, expires 2099-01-31T00:00:00Z)" "$STDIN_OUT"
+unset CEXT_MOCK_VERIF BROWSER
+
+# ---- idempotent login: existing credentials -----------------------------------
+# helper-level: valid stored token reports identity and never prompts/stores
+export CEXT_MOCK_SCENARIO=tokeninfo
+unset CEXT_MOCK_VERIF BROWSER CEXT_TOKEN
+cext_token_store "storedsecret999"
+EXIST_OUT="$WORK/existing.out"; exist_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; _cext_login_try_existing' >"$EXIST_OUT" 2>&1 || exist_rc=$?
+check "existing valid token helper succeeds" [ "$exist_rc" -eq 0 ]
+check "existing valid token reports already logged in" grep -q "already logged in (token stored, mode 600)" "$EXIST_OUT"
+check "existing valid token shows publisher" grep -q "publisher: testone (active)" "$EXIST_OUT"
+check "existing valid token shows token name and prefix" grep -q "token: Laptop (cpm_pat_ab12)" "$EXIST_OUT"
+check "existing valid token shows Never expiry" grep -q "expires: Never" "$EXIST_OUT"
+check "existing valid token shows repository verification" grep -q "repository: crest-ide/extensions-registry (admin" "$EXIST_OUT"
+check "existing token secret never printed" bash -c '! grep -q storedsecret999 "$1"' _ "$EXIST_OUT"
+check "existing valid token left unchanged" bash -c '[ "$(cat "$1")" = "storedsecret999" ]' _ "$XDG_CONFIG_HOME/cext/token"
+
+# helper-level: expired/revoked stored token (401) -> rc 2, storage untouched
+export CEXT_MOCK_SCENARIO=authfail
+EXPIREDT_OUT="$WORK/existing-expired.out"; expiredt_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; _cext_login_try_existing' >"$EXPIREDT_OUT" 2>&1 || expiredt_rc=$?
+check "expired/revoked stored token helper returns 2" [ "$expiredt_rc" -eq 2 ]
+check "expired/revoked stored token explained" grep -q "no longer valid" "$EXPIREDT_OUT"
+check "expired/revoked explanation mentions expiry-or-revocation" grep -q "expired or been revoked" "$EXPIREDT_OUT"
+check "rejected stored token left unchanged" bash -c '[ "$(cat "$1")" = "storedsecret999" ]' _ "$XDG_CONFIG_HOME/cext/token"
+
+# helper-level: network failure -> rc 3, storage untouched
+export CEXT_MOCK_SCENARIO=netfail
+NETEXIST_OUT="$WORK/existing-netfail.out"; netexist_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; _cext_login_try_existing' >"$NETEXIST_OUT" 2>&1 || netexist_rc=$?
+check "unreachable registry helper returns 3" [ "$netexist_rc" -eq 3 ]
+check "network failure explained" grep -q "could not validate the existing token (network failure" "$NETEXIST_OUT"
+check "network failure leaves stored token unchanged" bash -c '[ "$(cat "$1")" = "storedsecret999" ]' _ "$XDG_CONFIG_HOME/cext/token"
+
+# helper-level: no credentials -> rc 1; env-only credentials -> rc 0 with env note
+export CEXT_MOCK_SCENARIO=happy
+cext_token_clear
+NONEEXIST_OUT="$WORK/existing-none.out"; nonexist_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; _cext_login_try_existing' >"$NONEEXIST_OUT" 2>&1 || nonexist_rc=$?
+check "no credentials helper returns 1" [ "$nonexist_rc" -eq 1 ]
+ENVEXIST_OUT="$WORK/existing-env.out"; envexist_rc=0
+bash -c 'export CEXT_TOKEN=envtoken999; . lib/config.sh; . lib/http.sh; . lib/auth.sh; _cext_login_try_existing' >"$ENVEXIST_OUT" 2>&1 || envexist_rc=$?
+check "env token helper succeeds" [ "$envexist_rc" -eq 0 ]
+check "env token reported as env-sourced" grep -q "already logged in (CEXT_TOKEN env)" "$ENVEXIST_OUT"
+check "env token secret never printed" bash -c '! grep -q envtoken999 "$1"' _ "$ENVEXIST_OUT"
+
+# TTY integration: repeated interactive login validates instead of prompting
+export CEXT_MOCK_SCENARIO=happy
+unset CEXT_MOCK_VERIF BROWSER CEXT_TOKEN
+cext_token_store "ttytoken123"
+: > "$CEXT_MOCK_LOG"
+TTY_OUT="$WORK/tty-relogin.out"; tty_rc=0
+timeout 15 script -qec "bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; cmd_login'" /dev/null >"$TTY_OUT" 2>&1 || tty_rc=$?
+check "interactive re-login succeeds without prompting" [ "$tty_rc" -eq 0 ]
+check "interactive re-login reports already logged in" grep -q "already logged in" "$TTY_OUT"
+check "interactive re-login shows publisher" grep -q "publisher: testone (active)" "$TTY_OUT"
+check "interactive re-login does not open browser" bash -c '! grep -q "opener:" "$1"' _ "$CEXT_MOCK_LOG"
+check "interactive re-login token unchanged" bash -c '[ "$(cat "$1")" = "ttytoken123" ]' _ "$XDG_CONFIG_HOME/cext/token"
+check "interactive re-login keeps mode 600" bash -c '[ "$(stat -c %a "$1")" = "600" ]' _ "$XDG_CONFIG_HOME/cext/token"
+check "interactive re-login token not printed" bash -c '! grep -q ttytoken123 "$1"' _ "$TTY_OUT"
+
+# TTY integration: expired stored token explains, offers fresh login, failed store preserves old token
+export CEXT_MOCK_SCENARIO=authfail
+cext_token_store "oldtoken123"
+EXPIREDTTY_OUT="$WORK/tty-expired.out"; expiredtty_rc=0
+(sleep 2; printf 'newtoken777\n') | timeout 20 script -qec "bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; cmd_login'" /dev/null >"$EXPIREDTTY_OUT" 2>&1 || expiredtty_rc=$?
+check "interactive expired-token login explains failure" grep -q "no longer valid" "$EXPIREDTTY_OUT"
+check "interactive expired-token login offers fresh prompt" grep -q "Paste publisher token" "$EXPIREDTTY_OUT"
+check "failed fresh login preserves expired stored token" bash -c '[ "$(cat "$1")" = "oldtoken123" ]' _ "$XDG_CONFIG_HOME/cext/token"
+
+# --force: replaces credentials even when the stored token is valid (arg form)
+export CEXT_MOCK_SCENARIO=happy
+cext_token_store "firsttoken123"
+FORCE_OUT="$WORK/force.out"; force_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; cmd_login --force secondtoken999' >"$FORCE_OUT" 2>&1 || force_rc=$?
+check "login --force <TOKEN> succeeds" [ "$force_rc" -eq 0 ]
+check "login --force stores the new token" bash -c '[ "$(cat "$1")" = "secondtoken999" ]' _ "$XDG_CONFIG_HOME/cext/token"
+check "login --force reports stored login" grep -q "logged in (token stored, mode 600)" "$FORCE_OUT"
+check "login --force new token not printed" bash -c '! grep -q secondtoken999 "$1"' _ "$FORCE_OUT"
+
+# --force (TTY): prompts and opens the browser despite a valid stored token
+cext_token_store "ttytokenforce1"
+: > "$CEXT_MOCK_LOG"
+FORCETTY_OUT="$WORK/tty-force.out"; forcetty_rc=0
+(sleep 2; printf 'forcedtoken999\n') | timeout 20 script -qec "bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; cmd_login --force'" /dev/null >"$FORCETTY_OUT" 2>&1 || forcetty_rc=$?
+check "login --force (TTY) succeeds via prompt" [ "$forcetty_rc" -eq 0 ]
+check "login --force (TTY) opens browser" grep -q "opener:https://registry.invalid/cli" "$CEXT_MOCK_LOG"
+check "login --force (TTY) stores the pasted token" bash -c '[ "$(cat "$1")" = "forcedtoken999" ]' _ "$XDG_CONFIG_HOME/cext/token"
+check "login --force (TTY) token not printed" bash -c '! grep -q forcedtoken999 "$1"' _ "$FORCETTY_OUT"
+check "login --force (TTY) keeps mode 600" bash -c '[ "$(stat -c %a "$1")" = "600" ]' _ "$XDG_CONFIG_HOME/cext/token"
+export CEXT_MOCK_SCENARIO=happy
 unset CEXT_MOCK_VERIF BROWSER
 
 echo

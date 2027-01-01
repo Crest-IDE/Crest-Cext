@@ -4,6 +4,9 @@
 # a CLI token, then pastes it at a hidden prompt. Manual modes remain:
 # `cext login <TOKEN>`, a token piped on stdin, or CEXT_TOKEN env (CI).
 # Tokens are validated via GET /me before storing and are never printed.
+# Plain `cext login` on a terminal is idempotent: a still-valid stored
+# token is validated and reported instead of prompting again; --force
+# skips that check and always replaces the stored credentials.
 
 # cext_auth_require_token: echoes token or fails with guidance.
 cext_auth_require_token() {
@@ -82,6 +85,29 @@ _cext_login_report_verifications() {
   return 0
 }
 
+# _cext_login_print_identity: print publisher (and, when the registry
+# provides it, non-secret token details) from the GET /me body file.
+# Reads $CEXT_HTTP_BODY_FILE; the caller owns/removes that file.
+_cext_login_print_identity() {
+  local login status
+  login="$(jq -r '.github_login // "?"' "$CEXT_HTTP_BODY_FILE" 2>/dev/null || printf '?')"
+  status="$(jq -r '.status // "?"' "$CEXT_HTTP_BODY_FILE" 2>/dev/null || printf '?')"
+  printf 'publisher: %s (%s)\n' "$login" "$status"
+  if jq -e '.token' "$CEXT_HTTP_BODY_FILE" >/dev/null 2>&1; then
+    local tname tprefix texpires tnever
+    tname="$(jq -r '.token.name // ""' "$CEXT_HTTP_BODY_FILE" 2>/dev/null || true)"
+    tprefix="$(jq -r '.token.token_prefix // ""' "$CEXT_HTTP_BODY_FILE" 2>/dev/null || true)"
+    texpires="$(jq -r '.token.expires_at // ""' "$CEXT_HTTP_BODY_FILE" 2>/dev/null || true)"
+    tnever="$(jq -r '.token.never_expires // false' "$CEXT_HTTP_BODY_FILE" 2>/dev/null || printf 'false')"
+    printf 'token: %s (%s)\n' "${tname:-unnamed}" "${tprefix:-unknown}"
+    if [ "$tnever" = "true" ] || [ "$texpires" = "9999-12-31T23:59:59Z" ]; then
+      echo "expires: Never"
+    elif [ -n "$texpires" ]; then
+      printf 'expires: %s\n' "$texpires"
+    fi
+  fi
+}
+
 # _cext_login_validate_and_store <token>: shared step for every login mode.
 # Strips whitespace, rejects empty, validates via GET /me before storing
 # (a failed validation leaves any previously stored token intact), then
@@ -104,28 +130,90 @@ _cext_login_validate_and_store() {
     cext_http_show_error "$CEXT_HTTP_BODY_FILE" "token rejected"
     rm -f "$CEXT_HTTP_BODY_FILE"; return 1
   fi
-  local login status
-  login="$(jq -r '.github_login // "?"' "$CEXT_HTTP_BODY_FILE" 2>/dev/null || printf '?')"
-  status="$(jq -r '.status // "?"' "$CEXT_HTTP_BODY_FILE" 2>/dev/null || printf '?')"
-  rm -f "$CEXT_HTTP_BODY_FILE"
-  cext_token_store "$token" || { echo "error: cannot store token" >&2; return 1; }
+  if ! cext_token_store "$token"; then
+    echo "error: cannot store token" >&2
+    rm -f "$CEXT_HTTP_BODY_FILE"; return 1
+  fi
   echo "logged in (token stored, mode 600)"
-  printf 'publisher: %s (%s)\n' "$login" "$status"
+  _cext_login_print_identity
+  rm -f "$CEXT_HTTP_BODY_FILE"
+  _cext_login_report_verifications "$base" "$token"
+  return 0
+}
+
+# _cext_login_try_existing: validate already-present credentials (stored
+# token file first, then CEXT_TOKEN env) WITHOUT prompting or storing.
+# Returns 0 = valid (identity + verifications already printed),
+# 1 = no credentials present, 2 = rejected by the server (expired or
+# revoked; caller explains and offers a fresh login),
+# 3 = could not validate (network failure; caller aborts, nothing changed).
+# The token itself is only ever sent as the Authorization header.
+_cext_login_try_existing() {
+  local token="" source=""
+  token="$(cat "$CEXT_TOKEN_FILE" 2>/dev/null || true)"
+  source="file"
+  if [ -z "$token" ] && [ -n "${CEXT_TOKEN:-}" ]; then
+    token="$CEXT_TOKEN"
+    source="env"
+  fi
+  token="$(printf '%s' "$token" | tr -d ' \r\n')"
+  if [ -z "$token" ]; then return 1; fi
+  local base; base="$(cext_registry_url)"
+  if ! cext_http_request GET "$base/me" "$token"; then
+    echo "note: could not validate the existing token (network failure reaching $base)" >&2
+    if [ -n "${CEXT_HTTP_BODY_FILE:-}" ]; then rm -f "$CEXT_HTTP_BODY_FILE"; fi
+    return 3
+  fi
+  if [ "$CEXT_HTTP_STATUS" != "200" ]; then
+    echo "note: the existing token is no longer valid (HTTP $CEXT_HTTP_STATUS) — it may have expired or been revoked" >&2
+    cext_http_show_error "$CEXT_HTTP_BODY_FILE" "token rejected"
+    rm -f "$CEXT_HTTP_BODY_FILE"
+    return 2
+  fi
+  if [ "$source" = "env" ]; then
+    echo "already logged in (CEXT_TOKEN env)"
+  else
+    echo "already logged in (token stored, mode 600)"
+  fi
+  _cext_login_print_identity
+  rm -f "$CEXT_HTTP_BODY_FILE"
   _cext_login_report_verifications "$base" "$token"
   return 0
 }
 
 cmd_login() {
   cext_require_cmds curl jq || return 1
-  local token="" browser_mode=0
-  if [ "${1:-}" = "--browser" ]; then
+  local token="" browser_mode=0 force=0
+  local _arg
+  for _arg in "$@"; do
+    case "$_arg" in
+      --force) force=1 ;;
+      --browser) browser_mode=1 ;;
+      *) [ -z "$token" ] && token="$_arg" ;;
+    esac
+  done
+  if [ "$force" -eq 0 ] && [ -z "$token" ] && [ "$browser_mode" -eq 0 ] && [ -t 0 ]; then
+    # Interactive default path: already-stored credentials win. A valid
+    # token reports the current login and exits without prompting; an
+    # expired/revoked one explains itself and falls through to a fresh
+    # login below; a network failure aborts without touching storage.
+    local existing_rc=0
+    _cext_login_try_existing || existing_rc=$?
+    if [ "$existing_rc" -eq 0 ]; then return 0; fi
+    if [ "$existing_rc" -eq 3 ]; then
+      echo "error: could not validate the existing token; stored credentials left unchanged. Re-run with 'cext login --force' to replace them." >&2
+      return 1
+    fi
+    if [ "$existing_rc" -eq 2 ]; then
+      echo "hint: paste a fresh token below to replace the stored one, or press Ctrl+C to abort" >&2
+    fi
     browser_mode=1
-  elif [ -n "${1:-}" ]; then
-    token="$1"
-  elif [ ! -t 0 ]; then
-    token="$(cat)"
-  else
-    browser_mode=1
+  elif [ -z "$token" ] && [ "$browser_mode" -eq 0 ]; then
+    if [ -t 0 ]; then
+      browser_mode=1
+    else
+      token="$(cat)"
+    fi
   fi
   if [ "$browser_mode" -eq 1 ]; then
     local base url

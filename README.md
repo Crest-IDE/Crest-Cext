@@ -26,6 +26,13 @@ proven): `POST /v1/submissions` (storage-backed) → `storage-upload-intent`
 
 ## Authentication
 
+- Already logged in? Plain `cext login` on a terminal first validates the
+  stored token (`GET /me`): if it is still valid it prints the publisher,
+  token name/expiration (when the registry provides them) and repository
+  verifications, then exits without prompting. If the stored token was
+  revoked or expired it explains that and offers a fresh login; if the
+  registry cannot be reached it aborts without touching the stored token.
+  `cext login --force` skips the check and always replaces credentials.
 - Interactive (browser-assisted): run `cext login` on a terminal — this
   is the default — or `cext login --browser` to force it. `cext` opens
   `<registry>/cli` in your browser (via `$BROWSER`, `xdg-open`, `open`,

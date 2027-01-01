@@ -16,8 +16,11 @@ cext_usage() {
 cext - build and publish Crest extensions
 
 Usage:
-  cext login                 Browser-assisted login (default on a terminal):
-                             open <registry>/cli, create a CLI token, paste it (hidden)
+  cext login                 If already logged in, validate the stored token and
+                             report the current publisher (no prompt). Otherwise
+                             browser-assisted login: open <registry>/cli, create
+                             a CLI token, paste it (hidden)
+  cext login --force         Replace stored credentials (skip the existing-token check)
   cext login --browser       Browser-assisted login (forced, even when stdin is not a TTY)
   cext login TOKEN           Log in with a publisher token passed as an argument
   cext logout                Remove the stored token
