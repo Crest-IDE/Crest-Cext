@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# cext - build and publish Crest extensions to the Crest Extensions Registry.
+set -u
+
+CEXT_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CEXT_LIB_DIR="$(cd "$CEXT_BIN_DIR/../lib" 2>/dev/null && pwd || printf '%s' "$CEXT_BIN_DIR/../lib")"
+
+# shellcheck disable=SC1090
+for _lib in config http auth package registry; do
+  # shellcheck source=/dev/null
+  . "$CEXT_LIB_DIR/$_lib.sh" || { echo "error: cannot load lib/$_lib.sh" >&2; exit 1; }
+done
+
+cext_usage() {
+  cat <<'EOF'
+cext - build and publish Crest extensions
+
+Usage:
+  cext login [TOKEN]        Log in with a publisher token (hidden prompt if omitted)
+  cext logout               Remove the stored token
+  cext build [DIR]          Build <id>-<version>.cpm from DIR (default: current dir)
+  cext publish [DIR]        Build and publish DIR to the registry
+  cext status [SUBMISSION]  Show login status, or one submission's status/poll
+
+Environment:
+  CEXT_TOKEN                Publisher token (CI). Takes precedence over stored token.
+  CEXT_REGISTRY_URL         Registry base URL (default: staging worker)
+  XDG_CONFIG_HOME           Config base dir (default: ~/.config; token at cext/token, mode 600)
+
+Dependencies:
+  curl jq zip unzip sha256sum (required; install with your package manager)
+
+Examples:
+  cext login
+  cext build ~/my-extension
+  cext publish ~/my-extension
+  CEXT_TOKEN=... cext publish .
+EOF
+}
+
+_cExt_find_manifest() {
+  local dir="${1:-.}"
+  if [ -f "$dir/extension.json" ]; then printf '%s' "$dir"; return 0; fi
+  echo "error: extension.json not found in $dir" >&2
+  echo "hint: run inside the extension directory or pass its path" >&2
+  return 1
+}
+
+cmd_build() {
+  cext_pkg_require_tools || return 1
+  local dir; dir="$(_cExt_find_manifest "${1:-.}")" || return 1
+  local manifest="$dir/extension.json"
+  cext_pkg_validate_manifest "$manifest" || return 1
+  local id version
+  id="$(jq -r '.id' "$manifest")"; version="$(jq -r '.version' "$manifest")"
+  local out="$dir/dist/${id}-${version}.cpm"
+  cext_pkg_build "$dir" "$out" || { echo "error: build failed" >&2; return 1; }
+  echo "built: $out"
+  echo "sha256: $CEXT_PKG_SHA256"
+  echo "size: $CEXT_PKG_SIZE bytes"
+  return 0
+}
+
+cmd_publish() {
+  cext_pkg_require_tools || return 1
+  cext_require_cmds curl jq || return 1
+  local dir; dir="$(_cExt_find_manifest "${1:-.}")" || return 1
+  local manifest="$dir/extension.json"
+  cext_pkg_validate_manifest "$manifest" || return 1
+  local id version
+  id="$(jq -r '.id' "$manifest")"; version="$(jq -r '.version' "$manifest")"
+  local out="$dir/dist/${id}-${version}.cpm"
+  cext_pkg_build "$dir" "$out" || { echo "error: build failed" >&2; return 1; }
+  echo "built: $out (sha256=$CEXT_PKG_SHA256, $CEXT_PKG_SIZE bytes)"
+  cext_registry_publish "$manifest" "$out"
+  return $?
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    login) shift; cmd_login "$@" ;;
+    logout) cmd_logout ;;
+    build) shift; cmd_build "$@" ;;
+    publish) shift; cmd_publish "$@" ;;
+    status)
+      shift
+      if [ -n "${1:-}" ]; then cext_registry_status "$1"; else cmd_status; fi
+      ;;
+    -h|--help|help|"") cext_usage; [ -n "$cmd" ] && [ "$cmd" != "-h" ] && [ "$cmd" != "--help" ] && [ "$cmd" != "help" ] && return 2; return 0 ;;
+    *) echo "error: unknown command '$cmd'" >&2; cext_usage >&2; return 2 ;;
+  esac
+}
+
+main "$@"
+exit $?

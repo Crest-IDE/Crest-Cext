@@ -1,0 +1,13 @@
+# Never commit real state
+.dev.secrets.local
+.env
+token
+config/token
+
+# Build output
+dist/
+*.cpm
+
+# Logs/temp
+*.log
+.DS_Store
