@@ -17,7 +17,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/cext-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 export XDG_CONFIG_HOME="$WORK/config"
 export CEXT_REGISTRY_URL="https://registry.invalid"
-unset CEXT_TOKEN
+unset CEXT_TOKEN BROWSER CEXT_MOCK_VERIF
 
 # ---- mock curl on PATH ---------------------------------------------------
 MOCKBIN="$WORK/bin"; mkdir -p "$MOCKBIN"
@@ -50,6 +50,12 @@ case "$scenario" in
     emit '{"error":{"code":"unauthenticated","message":"invalid or expired token"}}'; printf '401'; exit 0 ;;
   *)
     case "$method:$url" in
+      GET:*"/v1/repository-verifications")
+        case "${CEXT_MOCK_VERIF:-fresh}" in
+          none) emit '{"items":[]}'; printf '200' ;;
+          expired) emit '{"items":[{"repository":"crest-ide/extensions-registry","permission":"admin","verified_at":"2019-12-01T00:00:00Z","expires_at":"2020-01-01T00:00:00Z"}]}'; printf '200' ;;
+          *) emit '{"items":[{"repository":"crest-ide/extensions-registry","permission":"admin","verified_at":"2027-01-01T00:00:00Z","expires_at":"2099-01-31T00:00:00Z"}]}'; printf '200' ;;
+        esac ;;
       GET:*"/me") emit '{"publisher_id":"p1","github_login":"testone","status":"active","is_maintainer":false}'; printf '200' ;;
       POST:*"/v1/submissions")
         if [ -n "$data_file" ] && grep -q '"storageProvider": *"tigris"' "$data_file" 2>/dev/null; then
@@ -66,6 +72,16 @@ case "$scenario" in
 esac
 MOCK
 chmod +x "$MOCKBIN/curl"
+cat > "$MOCKBIN/xdg-open" <<'MOCK'
+#!/usr/bin/env bash
+printf 'opener:%s\n' "$*" >> "${CEXT_MOCK_LOG:-/dev/null}"
+MOCK
+chmod +x "$MOCKBIN/xdg-open"
+cat > "$MOCKBIN/browser-stub" <<'MOCK'
+#!/usr/bin/env bash
+printf 'browser-opener:%s\n' "$*" >> "${CEXT_MOCK_LOG:-/dev/null}"
+MOCK
+chmod +x "$MOCKBIN/browser-stub"
 export PATH="$MOCKBIN:$PATH"
 export CEXT_MOCK_LOG="$WORK/curl.log"; : > "$CEXT_MOCK_LOG"
 
@@ -146,6 +162,141 @@ unset CEXT_TOKEN
 cext_token_store "logout-test-token"
 cmd_logout >/dev/null 2>&1
 check "logout clears token" bash -c '[ ! -f "$XDG_CONFIG_HOME/cext/token" ]'
+
+# ---- browser-assisted login ---------------------------------------------
+export CEXT_MOCK_SCENARIO=happy
+unset CEXT_MOCK_VERIF BROWSER
+
+# browser happy path (--browser; token pasted via piped stdin)
+: > "$CEXT_MOCK_LOG"
+BROWSER_OUT="$WORK/browser.out"; browser_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; printf "%s\n" "browsertoken123" | cmd_login --browser' >"$BROWSER_OUT" 2>&1 || browser_rc=$?
+check "browser login (--browser) succeeds" [ "$browser_rc" -eq 0 ]
+check "browser login opened /cli URL" grep -q "opener:https://registry.invalid/cli" "$CEXT_MOCK_LOG"
+check "browser login token not printed" bash -c '! grep -q browsertoken123 "$1"' _ "$BROWSER_OUT"
+check "browser login stored token" bash -c '[ "$(cat "$1")" = "browsertoken123" ]' _ "$XDG_CONFIG_HOME/cext/token"
+check "browser login stored token mode 600" bash -c '[ "$(stat -c %a "$1")" = "600" ]' _ "$XDG_CONFIG_HOME/cext/token"
+check "browser login shows publisher" grep -q "publisher: testone (active)" "$BROWSER_OUT"
+check "browser login shows fresh repository verification" grep -q "repository: crest-ide/extensions-registry (admin, expires 2099-01-31T00:00:00Z)" "$BROWSER_OUT"
+
+# opener selection: $BROWSER wins over xdg-open
+: > "$CEXT_MOCK_LOG"
+export BROWSER="$MOCKBIN/browser-stub"
+BROWSER_SEL_OUT="$WORK/browser-sel.out"; browser_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; printf "%s\n" "browsertoken456" | cmd_login --browser' >"$BROWSER_SEL_OUT" 2>&1 || browser_rc=$?
+unset BROWSER
+check "browser login (\$BROWSER) succeeds" [ "$browser_rc" -eq 0 ]
+check "browser login respects \$BROWSER stub" grep -q "browser-opener:https://registry.invalid/cli" "$CEXT_MOCK_LOG"
+check "browser login skips xdg-open when \$BROWSER set" bash -c '! grep -q "^opener:" "$1"' _ "$CEXT_MOCK_LOG"
+
+# opener selection: $BROWSER with spaces is word-split, URL appended last
+: > "$CEXT_MOCK_LOG"
+export BROWSER="$MOCKBIN/browser-stub --some-flag"
+BROWSER_FLAG_OUT="$WORK/browser-flag.out"; browser_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; printf "%s\n" "browsertoken789" | cmd_login --browser' >"$BROWSER_FLAG_OUT" 2>&1 || browser_rc=$?
+unset BROWSER
+check "browser login (\$BROWSER with args) succeeds" [ "$browser_rc" -eq 0 ]
+check "browser login word-splits \$BROWSER" grep -q "browser-opener:--some-flag https://registry.invalid/cli" "$CEXT_MOCK_LOG"
+
+# fallback when no opener exists: restricted PATH with only needed tools
+# (no xdg-open/open/termux-open-url, unlike the host /usr/bin)
+FALLBACKBIN="$WORK/fallbackbin"; mkdir -p "$FALLBACKBIN"
+for _tool in bash env jq tr date cat rm mktemp chmod mv mkdir grep; do
+  _path="$(command -v "$_tool" || true)"
+  if [ -n "$_path" ]; then ln -s "$_path" "$FALLBACKBIN/$_tool"; fi
+done
+ln -s "$MOCKBIN/curl" "$FALLBACKBIN/curl"
+FALLBACK_OUT="$WORK/browser-fallback.out"; fallback_rc=0
+(
+  export PATH="$FALLBACKBIN"
+  unset BROWSER CEXT_MOCK_VERIF
+  export CEXT_MOCK_SCENARIO=happy
+  . lib/config.sh; . lib/http.sh; . lib/auth.sh
+  printf '%s\n' "fallbacktoken123" | cmd_login --browser
+) >"$FALLBACK_OUT" 2>&1 || fallback_rc=$?
+check "browser login fallback succeeds without opener" [ "$fallback_rc" -eq 0 ]
+check "browser login fallback prints /cli URL" grep -q "Open this URL in your browser: https://registry.invalid/cli" "$FALLBACK_OUT"
+check "browser login fallback prints instruction" grep -q "Log in with GitHub, create a CLI token on that page, then paste it below." "$FALLBACK_OUT"
+check "browser login fallback token not printed" bash -c '! grep -q fallbacktoken123 "$1"' _ "$FALLBACK_OUT"
+check "browser login fallback stored token" bash -c '[ "$(cat "$1")" = "fallbacktoken123" ]' _ "$XDG_CONFIG_HOME/cext/token"
+
+# P0-3 regression: an opener that exists but fails falls through to the next
+# candidate; the URL is printed only when every opener fails.
+cat > "$MOCKBIN/fail-opener" <<'MOCK'
+#!/usr/bin/env bash
+printf 'fail-opener:%s\n' "$*" >> "${CEXT_MOCK_LOG:-/dev/null}"
+exit 1
+MOCK
+chmod +x "$MOCKBIN/fail-opener"
+: > "$CEXT_MOCK_LOG"
+export CEXT_MOCK_SCENARIO=happy
+unset CEXT_MOCK_VERIF
+export BROWSER="$MOCKBIN/fail-opener"
+FAILTHROUGH_OUT="$WORK/browser-fallthrough.out"; fallthrough_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; printf "%s\n" "fallthrough123" | cmd_login --browser' >"$FAILTHROUGH_OUT" 2>&1 || fallthrough_rc=$?
+unset BROWSER
+check "browser login (failing \$BROWSER) succeeds via next opener" [ "$fallthrough_rc" -eq 0 ]
+check "failing opener was tried first" grep -q "fail-opener:https://registry.invalid/cli" "$CEXT_MOCK_LOG"
+check "next opener tried after failure" grep -q "opener:https://registry.invalid/cli" "$CEXT_MOCK_LOG"
+check "no URL fallback when next opener succeeds" bash -c '! grep -q "Open this URL" "$1"' _ "$FAILTHROUGH_OUT"
+check "fallthrough token not printed" bash -c '! grep -q fallthrough123 "$1"' _ "$FAILTHROUGH_OUT"
+check "fallthrough token stored" bash -c '[ "$(cat "$1")" = "fallthrough123" ]' _ "$XDG_CONFIG_HOME/cext/token"
+
+ALLFAIL_OUT="$WORK/browser-allfail.out"; allfail_rc=0
+(
+  export PATH="$FALLBACKBIN"
+  export BROWSER="$MOCKBIN/fail-opener"
+  export CEXT_MOCK_SCENARIO=happy
+  . lib/config.sh; . lib/http.sh; . lib/auth.sh
+  printf '%s\n' "allfail123" | cmd_login --browser
+) >"$ALLFAIL_OUT" 2>&1 || allfail_rc=$?
+unset BROWSER
+check "browser login (all openers fail) succeeds via URL fallback" [ "$allfail_rc" -eq 0 ]
+check "all-openers-fail prints /cli URL" grep -q "Open this URL in your browser: https://registry.invalid/cli" "$ALLFAIL_OUT"
+check "all-openers-fail token not printed" bash -c '! grep -q allfail123 "$1"' _ "$ALLFAIL_OUT"
+check "all-openers-fail token stored" bash -c '[ "$(cat "$1")" = "allfail123" ]' _ "$XDG_CONFIG_HOME/cext/token"
+
+# invalid token in browser mode: failure leaves stored token intact
+export CEXT_MOCK_SCENARIO=authfail
+unset CEXT_MOCK_VERIF BROWSER
+cext_token_store "goodtoken123"
+INVALID_OUT="$WORK/browser-invalid.out"; invalid_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; printf "%s\n" "badtoken999" | cmd_login --browser' >"$INVALID_OUT" 2>&1 || invalid_rc=$?
+export CEXT_MOCK_SCENARIO=happy
+check "browser login rejected on 401" [ "$invalid_rc" -ne 0 ]
+check "invalid browser login preserves stored token" bash -c '[ "$(cat "$1")" = "goodtoken123" ]' _ "$XDG_CONFIG_HOME/cext/token"
+check "invalid browser login token not printed" bash -c '! grep -q badtoken999 "$1"' _ "$INVALID_OUT"
+
+# no verifications: warning, but login still succeeds and stores
+export CEXT_MOCK_SCENARIO=happy CEXT_MOCK_VERIF=none
+unset BROWSER
+NONE_OUT="$WORK/browser-none.out"; none_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; printf "%s\n" "noneveriftoken" | cmd_login --browser' >"$NONE_OUT" 2>&1 || none_rc=$?
+unset CEXT_MOCK_VERIF
+check "login with no verifications succeeds" [ "$none_rc" -eq 0 ]
+check "login warns when no fresh verification" grep -q "no fresh repository verification" "$NONE_OUT"
+check "login with no verifications stored token" bash -c '[ "$(cat "$1")" = "noneveriftoken" ]' _ "$XDG_CONFIG_HOME/cext/token"
+
+# expired verification: warning shown
+export CEXT_MOCK_SCENARIO=happy CEXT_MOCK_VERIF=expired
+unset BROWSER
+EXPIRED_OUT="$WORK/browser-expired.out"; expired_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; printf "%s\n" "expiredveriftoken" | cmd_login --browser' >"$EXPIRED_OUT" 2>&1 || expired_rc=$?
+unset CEXT_MOCK_VERIF
+check "login with expired verification succeeds" [ "$expired_rc" -eq 0 ]
+check "login warns on expired verification" grep -q "no fresh repository verification" "$EXPIRED_OUT"
+
+# retained stdin mode (no arg, stdin not a TTY): no opener, shared reporting
+export CEXT_MOCK_SCENARIO=happy
+unset CEXT_MOCK_VERIF BROWSER
+: > "$CEXT_MOCK_LOG"
+STDIN_OUT="$WORK/stdin.out"; stdin_rc=0
+bash -c '. lib/config.sh; . lib/http.sh; . lib/auth.sh; printf "%s\n" "stdintoken123" | cmd_login' >"$STDIN_OUT" 2>&1 || stdin_rc=$?
+check "stdin login still succeeds" [ "$stdin_rc" -eq 0 ]
+check "stdin login does not invoke opener" bash -c '! grep -q "^opener:" "$1"' _ "$CEXT_MOCK_LOG"
+check "stdin login stored token" bash -c '[ "$(cat "$1")" = "stdintoken123" ]' _ "$XDG_CONFIG_HOME/cext/token"
+check "stdin login shows fresh repository verification" grep -q "repository: crest-ide/extensions-registry (admin, expires 2099-01-31T00:00:00Z)" "$STDIN_OUT"
+unset CEXT_MOCK_VERIF BROWSER
 
 echo
 printf 'passed %d, failed %d\n' "$PASS" "$FAIL"

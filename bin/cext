@@ -16,15 +16,21 @@ cext_usage() {
 cext - build and publish Crest extensions
 
 Usage:
-  cext login [TOKEN]        Log in with a publisher token (hidden prompt if omitted)
-  cext logout               Remove the stored token
-  cext build [DIR]          Build <id>-<version>.cpm from DIR (default: current dir)
-  cext publish [DIR]        Build and publish DIR to the registry
-  cext status [SUBMISSION]  Show login status, or one submission's status/poll
+  cext login                 Browser-assisted login (default on a terminal):
+                             open <registry>/cli, create a CLI token, paste it (hidden)
+  cext login --browser       Browser-assisted login (forced, even when stdin is not a TTY)
+  cext login TOKEN           Log in with a publisher token passed as an argument
+  cext logout                Remove the stored token
+  cext build [DIR]           Build <id>-<version>.cpm from DIR (default: current dir)
+  cext publish [DIR]         Build and publish DIR to the registry
+  cext status [SUBMISSION]   Show login status, or one submission's status/poll
+
+  With no argument and stdin not a TTY, cext login reads the token from stdin.
 
 Environment:
   CEXT_TOKEN                Publisher token (CI). Takes precedence over stored token.
   CEXT_REGISTRY_URL         Registry base URL (default: staging worker)
+  BROWSER                   Browser opener for login (fallback: xdg-open, open, termux-open-url)
   XDG_CONFIG_HOME           Config base dir (default: ~/.config; token at cext/token, mode 600)
 
 Dependencies:
